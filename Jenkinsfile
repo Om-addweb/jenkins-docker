@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -80,30 +81,93 @@ pipeline {
             steps {
                 sshagent(credentials: ['ec2-test-deploy-key']) {
                     sh '''
-                        ssh ubuntu@$EC2_HOST "
-                            set -e
+                        ssh ubuntu@$EC2_HOST \
+                          "bash -s -- '$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG' '$ECR_REGISTRY' '$AWS_DEFAULT_REGION'" <<'REMOTE'
 
-                            IMAGE='$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG'
+                            set -Eeuo pipefail
+
+                            IMAGE="$1"
+                            ECR_REGISTRY="$2"
+                            AWS_DEFAULT_REGION="$3"
+
+                            echo "Authenticating EC2 with ECR..."
 
                             aws ecr get-login-password \
-                              --region eu-north-1 |
+                              --region "$AWS_DEFAULT_REGION" |
                             docker login \
                               --username AWS \
-                              --password-stdin $ECR_REGISTRY
+                              --password-stdin "$ECR_REGISTRY"
 
-                            docker pull \\$IMAGE
+                            echo "Pulling new image: $IMAGE"
+
+                            docker pull "$IMAGE"
+
+                            echo "Checking previous container..."
+
+                            PREVIOUS_IMAGE=$(docker inspect \
+                              --format='{{.Image}}' \
+                              ecr-cicd-test 2>/dev/null || true)
+
+                            rollback() {
+                                echo "Deployment failed. Starting rollback..."
+
+                                docker rm -f ecr-cicd-test 2>/dev/null || true
+
+                                if [ -n "$PREVIOUS_IMAGE" ]; then
+                                    docker run -d \
+                                      --name ecr-cicd-test \
+                                      --restart unless-stopped \
+                                      -p 127.0.0.1:8097:80 \
+                                      "$PREVIOUS_IMAGE"
+
+                                    echo "Rollback successful."
+                                else
+                                    echo "No previous image available for rollback."
+                                fi
+                            }
+
+                            echo "Removing previous test container..."
 
                             docker rm -f ecr-cicd-test 2>/dev/null || true
 
-                            docker run -d \
+                            echo "Starting new container..."
+
+                            if ! docker run -d \
                               --name ecr-cicd-test \
                               --restart unless-stopped \
                               -p 127.0.0.1:8097:80 \
-                              \\$IMAGE
+                              "$IMAGE"; then
 
-                            sleep 3
-                            curl -fsS http://127.0.0.1:8097/
-                        "
+                                rollback
+                                exit 1
+                            fi
+
+                            echo "Checking application health..."
+
+                            HEALTH_OK=false
+
+                            for attempt in 1 2 3 4 5; do
+
+                                if curl -fsS http://127.0.0.1:8097/; then
+                                    HEALTH_OK=true
+                                    break
+                                fi
+
+                                echo "Health check attempt $attempt failed."
+                                sleep 3
+
+                            done
+
+                            if [ "$HEALTH_OK" != "true" ]; then
+                                echo "New deployment health check failed."
+
+                                rollback
+                                exit 1
+                            fi
+
+                            echo "New deployment successful!"
+
+REMOTE
                     '''
                 }
             }
