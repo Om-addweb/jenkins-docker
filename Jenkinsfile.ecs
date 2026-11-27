@@ -13,7 +13,7 @@ pipeline {
         ECR_REPOSITORY = 'test'
         ECS_CLUSTER = 'jenkins-fargate-cluster'
         ECS_SERVICE = 'jenkins-farget-task-service-s47kwf9j'
-        ECS_TASK_FAMILY = 'jenkins-fargate-task'
+        ECS_TASK_FAMILY = 'jenkins-farget-task'
         ECS_CONTAINER_NAME = 'jenkins-fargate-app'
         IMAGE_TAG = "github-${BUILD_NUMBER}"
     }
