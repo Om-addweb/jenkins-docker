@@ -14,7 +14,7 @@ pipeline {
         ECS_CLUSTER = 'jenkins-fargate-cluster'
         ECS_SERVICE = 'jenkins-farget-task-service-s47kwf9j'
         ECS_TASK_FAMILY = 'jenkins-farget-task'
-        ECS_CONTAINER_NAME = 'jenkins-fargate-app'
+        ECS_CONTAINER_NAME = 'jenkins-farget-app'
         IMAGE_TAG = "github-${BUILD_NUMBER}"
     }
 
