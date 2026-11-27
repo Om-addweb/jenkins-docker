@@ -1,0 +1,156 @@
+
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+    }
+
+    environment {
+        AWS_DEFAULT_REGION = 'eu-north-1'
+        AWS_ACCOUNT_ID = '248189933394'
+        ECR_REGISTRY = '248189933394.dkr.ecr.eu-north-1.amazonaws.com'
+        ECR_REPOSITORY = 'test'
+        ECS_CLUSTER = 'jenkins-fargate-cluster'
+        ECS_SERVICE = 'jenkins-farget-task-service-s47kwf9j'
+        ECS_TASK_FAMILY = 'jenkins-fargate-task'
+        ECS_CONTAINER_NAME = 'jenkins-fargate-app'
+        IMAGE_TAG = "github-${BUILD_NUMBER}"
+    }
+
+    stages {
+
+        stage('Checkout GitHub') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Check Tools') {
+            steps {
+                sh '''
+                    docker --version
+                    aws --version
+                    jq --version
+                '''
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                sh '''
+                    docker build -t $ECR_REPOSITORY:$IMAGE_TAG .
+                '''
+            }
+        }
+
+        stage('Push Image to ECR') {
+            steps {
+                withCredentials([[
+                    $class: 'AmazonWebServicesCredentialsBinding',
+                    credentialsId: 'ECR'
+                ]]) {
+                    sh '''
+                        set -e
+
+                        aws ecr get-login-password \
+                          --region $AWS_DEFAULT_REGION |
+                        docker login \
+                          --username AWS \
+                          --password-stdin $ECR_REGISTRY
+
+                        docker tag \
+                          $ECR_REPOSITORY:$IMAGE_TAG \
+                          $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+                        docker push \
+                          $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+                    '''
+                }
+            }
+        }
+
+        stage('Register ECS Task Definition') {
+            steps {
+                withCredentials([[
+                    $class: 'AmazonWebServicesCredentialsBinding',
+                    credentialsId: 'ECR'
+                ]]) {
+                    sh '''
+                        set -e
+
+                        IMAGE_URI="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+                        aws ecs describe-task-definition \
+                          --task-definition "$ECS_TASK_FAMILY" \
+                          --query taskDefinition \
+                          --output json > taskdef.json
+
+                        jq -e --arg NAME "$ECS_CONTAINER_NAME" \
+                          'any(.containerDefinitions[]; .name == $NAME)' \
+                          taskdef.json
+
+                        jq --arg IMAGE "$IMAGE_URI" \
+                           --arg NAME "$ECS_CONTAINER_NAME" \
+                           '(.containerDefinitions[] |
+                             select(.name == $NAME) | .image) = $IMAGE
+                            | del(
+                                .taskDefinitionArn,
+                                .revision,
+                                .status,
+                                .requiresAttributes,
+                                .compatibilities,
+                                .registeredAt,
+                                .registeredBy
+                              )' \
+                           taskdef.json > taskdef-new.json
+
+                        aws ecs register-task-definition \
+                          --cli-input-json file://taskdef-new.json \
+                          --query 'taskDefinition.taskDefinitionArn' \
+                          --output text > new-task-definition.txt
+
+                        echo "New task definition:"
+                        cat new-task-definition.txt
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to ECS Service') {
+            steps {
+                withCredentials([[
+                    $class: 'AmazonWebServicesCredentialsBinding',
+                    credentialsId: 'ECR'
+                ]]) {
+                    sh '''
+                        set -e
+
+                        NEW_TASK_DEFINITION=$(cat new-task-definition.txt)
+
+                        aws ecs update-service \
+                          --cluster "$ECS_CLUSTER" \
+                          --service "$ECS_SERVICE" \
+                          --task-definition "$NEW_TASK_DEFINITION"
+
+                        aws ecs wait services-stable \
+                          --cluster "$ECS_CLUSTER" \
+                          --services "$ECS_SERVICE"
+
+                        echo "ECS deployment successful!"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'GitHub to Jenkins to ECR to ECS deployment successful!'
+        }
+
+        failure {
+            echo 'ECS deployment failed. Check Console Output.'
+        }
+    }
+}
